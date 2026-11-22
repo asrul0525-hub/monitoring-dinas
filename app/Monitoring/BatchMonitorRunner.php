@@ -10,8 +10,10 @@ use App\Monitoring\Security\UnsafeUrlException;
 use Carbon\CarbonInterface;
 use Closure;
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\Client\Pool;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Throwable;
@@ -27,49 +29,59 @@ class BatchMonitorRunner
      */
     public function runAll(bool $async = false, ?CarbonInterface $at = null, ?Closure $onProgress = null): int
     {
-        if ($async) {
-            $count = 0;
-            foreach (Instansi::query()->select(['id'])->cursor() as $instansi) {
-                CheckInstansiJob::dispatch((int) $instansi->id);
-                $count++;
-            }
-
-            return $count;
-        }
-
-        if (! ($this->monitor instanceof LiveMonitor)) {
-            $count = 0;
-            foreach (Instansi::query()->cursor() as $instansi) {
-                $this->monitor->check($instansi, $at);
-                if ($onProgress) {
-                    $onProgress($instansi);
-                }
-                $count++;
-            }
-
-            return $count;
-        }
-
-        $concurrency = max(1, (int) config('monitoring.concurrency', 4));
-        $allInstansis = Instansi::query()->orderBy('id')->get();
-        if ($allInstansis->isEmpty()) {
+        $lock = Cache::lock('radar:run-all', 3600);
+        if (! $lock->get()) {
             return 0;
         }
 
-        $waves = self::interleaveIntoWaves($allInstansis, $concurrency);
-        $deferredRetries = [];
-        $total = 0;
+        try {
+            if ($async) {
+                $count = 0;
+                foreach (Instansi::query()->select(['id'])->cursor() as $instansi) {
+                    CheckInstansiJob::dispatch((int) $instansi->id);
+                    $count++;
+                }
 
-        foreach ($waves as $wave) {
-            $this->runLiveChunk($this->monitor, $wave, $deferredRetries, $at, $onProgress);
-            $total += $wave->count();
+                return $count;
+            }
+
+            if (! ($this->monitor instanceof LiveMonitor)) {
+                $count = 0;
+                foreach (Instansi::query()->cursor() as $instansi) {
+                    $this->monitor->check($instansi, $at);
+                    if ($onProgress) {
+                        $onProgress($instansi);
+                    }
+                    $count++;
+                }
+
+                return $count;
+            }
+
+            $concurrency = max(1, (int) config('monitoring.concurrency', 4));
+            $allInstansis = Instansi::query()->orderBy('id')->get();
+            if ($allInstansis->isEmpty()) {
+                return 0;
+            }
+
+            $batchStartedNs = hrtime(true);
+            $waves = self::interleaveIntoWaves($allInstansis, $concurrency);
+            $deferredRetries = [];
+            $total = 0;
+
+            foreach ($waves as $wave) {
+                $this->runLiveChunk($this->monitor, $wave, $deferredRetries, $at, $onProgress);
+                $total += $wave->count();
+            }
+
+            if ($deferredRetries !== []) {
+                $this->processDeferredRetries($this->monitor, $deferredRetries, $batchStartedNs, $at, $onProgress);
+            }
+
+            return $total;
+        } finally {
+            $lock->release();
         }
-
-        if ($deferredRetries !== []) {
-            $this->processDeferredRetries($this->monitor, $deferredRetries, $at, $onProgress);
-        }
-
-        return $total;
     }
 
     /**
@@ -341,6 +353,10 @@ class BatchMonitorRunner
                 if ($onProgress) {
                     $onProgress($instansi);
                 }
+            } catch (ModelNotFoundException) {
+                Log::info('Instansi dihapus saat batch monitoring berjalan, melewati pencatatan.', [
+                    'instansi_id' => $instansi->id,
+                ]);
             } catch (Throwable $e) {
                 report($e);
             }
@@ -357,47 +373,55 @@ class BatchMonitorRunner
     private function processDeferredRetries(
         LiveMonitor $liveMonitor,
         array $deferredRetries,
+        int $batchStartedNs,
         ?CarbonInterface $at = null,
         ?Closure $onProgress = null
     ): void {
         $retryTimeout = max(15, (int) config('monitoring.timeout', 14));
         $verifySsl = (bool) config('monitoring.verify_ssl', false);
+        $maxBatchSeconds = max(60, (int) config('monitoring.max_batch_seconds', 900));
 
         foreach ($deferredRetries as $item) {
+            /** @var Instansi $instansi */
+            $instansi = $item['instansi'];
+            $initial = $item['attempt'];
+
             try {
-                /** @var Instansi $instansi */
-                $instansi = $item['instansi'];
-                $initial = $item['attempt'];
+                $elapsedBatchSeconds = (hrtime(true) - $batchStartedNs) / 1_000_000_000;
 
-                LiveMonitor::waitBeforeRetry(1500);
-                $verified = $liveMonitor->performSingleFetch($instansi, $retryTimeout, $at, forceSkipFeed: true);
-
-                // Jika percobaan verifikasi pertama masih terkena 503 atau Timeout,
-                // gunakan fallback koneksi cURL mandiri yang bersih dengan batas 15 detik
-                if (
-                    $verified['http_code'] !== 200
-                    && ! app()->runningUnitTests()
-                    && LiveMonitor::isSoftTransientFailure($verified['http_code'], $verified['error'])
-                ) {
+                if ($elapsedBatchSeconds >= $maxBatchSeconds) {
+                    $final = $initial;
+                } else {
                     LiveMonitor::waitBeforeRetry(1500);
-                    $curlStartNs = hrtime(true);
-                    $cleanHtml = NextJsActionExtractor::fetchCleanHtml($instansi->url, timeout: 15, verifySsl: $verifySsl);
-                    if ($cleanHtml !== null) {
-                        $elapsedMs = max(1, (int) round((hrtime(true) - $curlStartNs) / 1_000_000));
-                        $verified = [
-                            'http_code' => 200,
-                            'response_ms' => $elapsedMs,
-                            'html_body' => $cleanHtml,
-                            'headers' => [],
-                            'feed_body' => null,
-                            'error' => null,
-                        ];
-                    }
-                }
+                    $verified = $liveMonitor->performSingleFetch($instansi, $retryTimeout, $at, forceSkipFeed: true);
 
-                $final = ($verified['http_code'] !== null || $initial['http_code'] === null)
-                    ? $verified
-                    : $initial;
+                    // Jika percobaan verifikasi pertama masih terkena 503 atau Timeout,
+                    // gunakan fallback koneksi cURL mandiri yang bersih dengan batas 15 detik
+                    if (
+                        $verified['http_code'] !== 200
+                        && ! app()->runningUnitTests()
+                        && LiveMonitor::isSoftTransientFailure($verified['http_code'], $verified['error'])
+                    ) {
+                        LiveMonitor::waitBeforeRetry(1500);
+                        $curlStartNs = hrtime(true);
+                        $cleanHtml = NextJsActionExtractor::fetchCleanHtml($instansi->url, timeout: 15, verifySsl: $verifySsl);
+                        if ($cleanHtml !== null) {
+                            $elapsedMs = max(1, (int) round((hrtime(true) - $curlStartNs) / 1_000_000));
+                            $verified = [
+                                'http_code' => 200,
+                                'response_ms' => $elapsedMs,
+                                'html_body' => $cleanHtml,
+                                'headers' => [],
+                                'feed_body' => null,
+                                'error' => null,
+                            ];
+                        }
+                    }
+
+                    $final = ($verified['http_code'] !== null || $initial['http_code'] === null)
+                        ? $verified
+                        : $initial;
+                }
 
                 $liveMonitor->recordCheckResult(
                     $instansi,
@@ -413,6 +437,10 @@ class BatchMonitorRunner
                 if ($onProgress) {
                     $onProgress($instansi);
                 }
+            } catch (ModelNotFoundException) {
+                Log::info('Instansi dihapus saat deferred retry berjalan, melewati pencatatan.', [
+                    'instansi_id' => $instansi->id,
+                ]);
             } catch (Throwable $e) {
                 report($e);
             }

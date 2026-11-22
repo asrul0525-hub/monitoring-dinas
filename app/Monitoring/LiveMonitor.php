@@ -15,9 +15,11 @@ use App\Monitoring\Security\OutboundUrlGuard;
 use App\Monitoring\Security\UnsafeUrlException;
 use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Pool;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Throwable;
@@ -327,9 +329,10 @@ class LiveMonitor implements Monitor
             ->setTimezone(config('app.timezone', 'UTC'));
         $freshnessDays = (int) Setting::get('freshness_days', 30);
 
-        $contentDate = $instansi->last_content_at ? CarbonImmutable::instance($instansi->last_content_at) : null;
-        $source = $instansi->content_source;
-        $resolvedFeedUrl = $instansi->feed_url;
+        $snapshotFeedUrl = $instansi->feed_url;
+        $detectedDate = null;
+        $detectedSource = null;
+        $resolvedFeedUrl = $snapshotFeedUrl;
         $blacklistReason = null;
 
         if ($httpCode === 200) {
@@ -337,8 +340,6 @@ class LiveMonitor implements Monitor
 
             if ($blacklistReason !== null) {
                 $error = $blacklistReason;
-                $contentDate = null;
-                $source = null;
             } else {
                 $detected = ContentFreshnessParser::detectWithSource(
                     $feedBody,
@@ -370,76 +371,113 @@ class LiveMonitor implements Monitor
                 }
 
                 if ($detected['date'] !== null) {
-                    $contentDate = $detected['date']->setTimezone(config('app.timezone', 'UTC'));
-                    $source = $detected['source'];
-                } elseif ($instansi->content_source === null) {
-                    $source = $detected['source'];
+                    $detectedDate = $detected['date']->setTimezone(config('app.timezone', 'UTC'));
+                    $detectedSource = $detected['source'];
+                } else {
+                    $detectedSource = $detected['source'];
                 }
             }
         }
 
-        // Opsi B (2-Strike Rule): Toleransi 1x gangguan transien sesaat (503/502/504/429/Timeout)
-        // pada website yang pada pengecekan terakhir terbukti sehat (HTTP 200 OK).
-        $isToleratedFirstStrike = false;
-        if (
-            $httpCode !== 200
-            && $httpCode !== 403
-            && $blacklistReason === null
-            && self::isSoftTransientFailure($httpCode, $error)
-        ) {
-            $previousCheck = Check::where('instansi_id', $instansi->id)
-                ->orderByDesc('id')
-                ->first();
+        // Seksi kritis atomik: lock baris instansi agar 2-Strike Rule, down_since, dan CAS feed_url bebas race condition
+        return DB::transaction(function () use (
+            $instansi,
+            $httpCode,
+            $responseMs,
+            $error,
+            $checkedAt,
+            $freshnessDays,
+            $snapshotFeedUrl,
+            $detectedDate,
+            $detectedSource,
+            $resolvedFeedUrl,
+            $blacklistReason
+        ): Check {
+            $fresh = Instansi::query()->lockForUpdate()->find($instansi->id);
+            if ($fresh === null) {
+                throw (new ModelNotFoundException)->setModel(Instansi::class, [$instansi->id]);
+            }
+
+            if ($blacklistReason !== null) {
+                $contentDate = null;
+                $source = null;
+            } else {
+                $contentDate = $detectedDate ?? ($fresh->last_content_at ? CarbonImmutable::instance($fresh->last_content_at) : null);
+                $source = $detectedDate !== null
+                    ? $detectedSource
+                    : ($fresh->content_source ?? $detectedSource);
+            }
+
+            // Opsi B (2-Strike Rule): Toleransi 1x gangguan transien sesaat (503/502/504/429/Timeout)
+            // pada website yang pada pengecekan terakhir terbukti sehat (HTTP 200 OK).
+            $isToleratedFirstStrike = false;
+            $effectiveError = $error;
 
             if (
-                $previousCheck !== null
-                && $previousCheck->http_code === 200
-                && $previousCheck->status !== Status::TidakAktif
-                && ! StatusCalculator::isToleratedTransientError($previousCheck->error)
+                $httpCode !== 200
+                && $httpCode !== 403
+                && $blacklistReason === null
+                && self::isSoftTransientFailure($httpCode, $effectiveError)
             ) {
-                $isToleratedFirstStrike = true;
-                $rawReason = $error ?? 'Gangguan jaringan sesaat';
-                $error = StatusCalculator::TOLERATED_TRANSIENT_PREFIX." ({$rawReason})";
+                $previousCheck = Check::where('instansi_id', $fresh->id)
+                    ->orderByDesc('id')
+                    ->first();
+
+                if (
+                    $previousCheck !== null
+                    && $previousCheck->http_code === 200
+                    && $previousCheck->status !== Status::TidakAktif
+                    && ! StatusCalculator::isToleratedTransientError($previousCheck->error)
+                ) {
+                    $isToleratedFirstStrike = true;
+                    $rawReason = $effectiveError ?? 'Gangguan jaringan sesaat';
+                    $effectiveError = StatusCalculator::TOLERATED_TRANSIENT_PREFIX." ({$rawReason})";
+                }
             }
-        }
 
-        $status = $blacklistReason !== null
-            ? Status::TidakAktif
-            : StatusCalculator::classify(
-                $httpCode,
-                $contentDate,
-                $checkedAt,
-                $freshnessDays,
-                $blacklistReason ?? ($isToleratedFirstStrike ? $error : null)
-            );
+            $status = $blacklistReason !== null
+                ? Status::TidakAktif
+                : StatusCalculator::classify(
+                    $httpCode,
+                    $contentDate,
+                    $checkedAt,
+                    $freshnessDays,
+                    $blacklistReason ?? ($isToleratedFirstStrike ? $effectiveError : null)
+                );
 
-        $check = Check::create([
-            'instansi_id' => $instansi->id,
-            'checked_at' => $checkedAt,
-            'http_code' => $httpCode,
-            'response_ms' => $responseMs,
-            'content_date' => $contentDate,
-            'content_source' => (($httpCode === 200 || $isToleratedFirstStrike) && $blacklistReason === null) ? $source : null,
-            'status' => $status,
-            'error' => $error,
-        ]);
+            $check = Check::create([
+                'instansi_id' => $fresh->id,
+                'checked_at' => $checkedAt,
+                'http_code' => $httpCode,
+                'response_ms' => $responseMs,
+                'content_date' => $contentDate,
+                'content_source' => (($httpCode === 200 || $isToleratedFirstStrike) && $blacklistReason === null) ? $source : null,
+                'status' => $status,
+                'error' => $effectiveError,
+            ]);
 
-        $downSince = $status === Status::TidakAktif
-            ? ($instansi->status === Status::TidakAktif && $instansi->down_since !== null ? $instansi->down_since : $checkedAt)
-            : null;
+            $downSince = $status === Status::TidakAktif
+                ? ($fresh->status === Status::TidakAktif && $fresh->down_since !== null ? $fresh->down_since : $checkedAt)
+                : null;
 
-        $instansi->update([
-            'status' => $status,
-            'feed_url' => $resolvedFeedUrl,
-            'last_checked_at' => $checkedAt,
-            'last_content_at' => $blacklistReason !== null ? null : ($contentDate ?? $instansi->last_content_at),
-            'last_response_ms' => $responseMs ?? ($isToleratedFirstStrike ? $instansi->last_response_ms : null),
-            'last_http_code' => $isToleratedFirstStrike ? 200 : $httpCode,
-            'content_source' => $blacklistReason !== null ? null : (($httpCode === 200 || $isToleratedFirstStrike) ? $source : $instansi->content_source),
-            'down_since' => $downSince,
-        ]);
+            // Compare-and-set feed_url: auto-discovery hanya menimpa jika admin tidak mengubah feed_url sejak snapshot
+            $feedUrlToSave = $fresh->feed_url === $snapshotFeedUrl ? $resolvedFeedUrl : $fresh->feed_url;
 
-        return $check;
+            $fresh->update([
+                'status' => $status,
+                'feed_url' => $feedUrlToSave,
+                'last_checked_at' => $checkedAt,
+                'last_content_at' => $blacklistReason !== null ? null : ($contentDate ?? $fresh->last_content_at),
+                'last_response_ms' => $responseMs ?? ($isToleratedFirstStrike ? $fresh->last_response_ms : null),
+                'last_http_code' => $isToleratedFirstStrike ? 200 : $httpCode,
+                'content_source' => $blacklistReason !== null ? null : (($httpCode === 200 || $isToleratedFirstStrike) ? $source : $fresh->content_source),
+                'down_since' => $downSince,
+            ]);
+
+            $instansi->setRawAttributes($fresh->getAttributes(), true);
+
+            return $check;
+        });
     }
 
     /**

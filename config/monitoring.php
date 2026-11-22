@@ -14,6 +14,7 @@ return [
     'feed_cache_hours' => (int) env('MONITOR_FEED_CACHE_HOURS', 6),
     'allowed_ports' => [80, 443, 8080, 8443],
     'max_body_bytes' => (int) env('MONITOR_MAX_BODY_BYTES', 3 * 1024 * 1024),
+    'max_batch_seconds' => (int) env('MONITOR_MAX_BATCH_SECONDS', 900),
 
     /*
     |--------------------------------------------------------------------------

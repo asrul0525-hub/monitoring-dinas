@@ -21,8 +21,12 @@ Route::middleware('auth')->group(function () {
         'show',
     ]);
 
-    Route::post('/instansi/{instansi}/cek', [InstansiCheckController::class, 'checkOne'])->name('instansi.cek');
-    Route::post('/cek-semua', [InstansiCheckController::class, 'checkAll'])->name('cek.semua');
+    Route::post('/instansi/{instansi}/cek', [InstansiCheckController::class, 'checkOne'])
+        ->middleware('throttle:cek-satuan')
+        ->name('instansi.cek');
+    Route::post('/cek-semua', [InstansiCheckController::class, 'checkAll'])
+        ->middleware('throttle:cek-semua')
+        ->name('cek.semua');
     Route::post('/notifikasi/dibaca', AlertSeenController::class)->name('notifikasi.dibaca');
     Route::get('/laporan', ReportController::class)->name('laporan.index');
     Route::get('/laporan/export/pdf', [ReportExportController::class, 'pdf'])->name('laporan.export.pdf');
