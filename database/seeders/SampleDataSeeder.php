@@ -15,12 +15,20 @@ class SampleDataSeeder extends Seeder
 {
     public function run(): void
     {
+        if (app()->isProduction()) {
+            $this->command?->error('SampleDataSeeder dilarang dijalankan di environment production.');
+
+            return;
+        }
+
+        $samplePassword = (string) (config('radar.admin_password') ?: 'password');
+
         foreach (['admin@diskominfo.test', 'admin@diskominfo.go.id'] as $adminEmail) {
-            User::query()->updateOrCreate(
+            User::query()->firstOrCreate(
                 ['email' => $adminEmail],
                 [
                     'name' => 'Admin Diskominfo',
-                    'password' => Hash::make((string) env('ADMIN_PASSWORD', 'password')),
+                    'password' => Hash::make($samplePassword),
                     'email_verified_at' => now(),
                     'alerts_seen_at' => now()->subDays(2),
                 ]
