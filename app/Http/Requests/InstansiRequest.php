@@ -3,6 +3,7 @@
 namespace App\Http\Requests;
 
 use App\Models\Instansi;
+use App\Rules\PublicHttpUrl;
 use Illuminate\Contracts\Validation\ValidationRule;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
@@ -53,9 +54,10 @@ class InstansiRequest extends FormRequest
                 'string',
                 'url:http,https',
                 'max:255',
+                new PublicHttpUrl,
                 Rule::unique('instansi', 'url')->ignore($ignoreId),
             ],
-            'feed_url' => ['nullable', 'string', 'url:http,https', 'max:255'],
+            'feed_url' => ['nullable', 'string', 'url:http,https', 'max:255', new PublicHttpUrl],
         ];
     }
 

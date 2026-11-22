@@ -11,12 +11,15 @@ use App\Monitoring\Inspectors\BlacklistKeywordInspector;
 use App\Monitoring\Parsers\ContentFreshnessParser;
 use App\Monitoring\Parsers\HtmlMetaParser;
 use App\Monitoring\Parsers\NextJsActionExtractor;
+use App\Monitoring\Security\OutboundUrlGuard;
+use App\Monitoring\Security\UnsafeUrlException;
 use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Pool;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 
 class LiveMonitor implements Monitor
@@ -145,18 +148,36 @@ class LiveMonitor implements Monitor
             && self::shouldRefreshContentFeed($instansi, $at);
 
         try {
-            if ($shouldFetchFeed) {
-                $responses = Http::pool(function (Pool $pool) use ($instansi, $timeout, $connectTimeout, $verifySsl, $userAgent) {
+            $mainOptions = OutboundUrlGuard::guzzleOptions($instansi->url);
+            $feedOptions = null;
+
+            if ($shouldFetchFeed && $instansi->feed_url !== null) {
+                try {
+                    $feedOptions = OutboundUrlGuard::guzzleOptions($instansi->feed_url);
+                } catch (UnsafeUrlException $feedGuardEx) {
+                    Log::warning('Feed URL diblokir kebijakan keamanan', [
+                        'instansi_id' => $instansi->id,
+                        'feed_url' => $instansi->feed_url,
+                        'reason' => $feedGuardEx->getMessage(),
+                    ]);
+                    $shouldFetchFeed = false;
+                }
+            }
+
+            if ($shouldFetchFeed && $feedOptions !== null) {
+                $responses = Http::pool(function (Pool $pool) use ($instansi, $timeout, $connectTimeout, $verifySsl, $userAgent, $mainOptions, $feedOptions) {
                     $mainReq = $pool->as('main')
                         ->timeout($timeout)
                         ->connectTimeout($connectTimeout)
                         ->withUserAgent($userAgent)
-                        ->withHeaders(self::defaultBrowserHeaders());
+                        ->withHeaders(self::defaultBrowserHeaders())
+                        ->withOptions($mainOptions);
 
                     $feedReq = $pool->as('feed')
                         ->timeout(min(6, $timeout))
                         ->connectTimeout($connectTimeout)
-                        ->withUserAgent($userAgent);
+                        ->withUserAgent($userAgent)
+                        ->withOptions($feedOptions);
 
                     if (! $verifySsl) {
                         $mainReq = $mainReq->withoutVerifying();
@@ -180,11 +201,25 @@ class LiveMonitor implements Monitor
 
                 $response = $mainResult;
                 if ($feedResult instanceof Response && $feedResult->successful()) {
-                    $feedBody = $feedResult->body();
+                    try {
+                        OutboundUrlGuard::assertPublicPeer($feedResult);
+                        OutboundUrlGuard::assertResponseSize($feedResult);
+                        $feedBody = $feedResult->body();
+                    } catch (UnsafeUrlException $feedEx) {
+                        Log::warning('Respons feed ditolak kebijakan keamanan', [
+                            'instansi_id' => $instansi->id,
+                            'reason' => $feedEx->getMessage(),
+                        ]);
+                    }
                 }
             } else {
-                $response = $this->httpClient($timeout)->get($instansi->url);
+                $response = $this->httpClient($timeout)
+                    ->withOptions($mainOptions)
+                    ->get($instansi->url);
             }
+
+            OutboundUrlGuard::assertPublicPeer($response);
+            OutboundUrlGuard::assertResponseSize($response);
 
             $transferTime = $response->transferStats?->getTransferTime();
             $elapsedMs = $transferTime !== null
@@ -197,8 +232,10 @@ class LiveMonitor implements Monitor
             if ($httpCode === 200) {
                 $htmlBody = $response->body();
             } elseif ($httpCode === 403) {
-                // Retry via native curl when WAF blocks default Guzzle fingerprint
-                $fallback = NextJsActionExtractor::fetchCleanHtml($instansi->url);
+                // Retry via hardened native curl when WAF blocks default Guzzle fingerprint
+                $fallback = app()->runningUnitTests()
+                    ? null
+                    : NextJsActionExtractor::fetchCleanHtml($instansi->url, verifySsl: $verifySsl);
                 if ($fallback !== null) {
                     $httpCode = 200;
                     $htmlBody = $fallback;
@@ -213,6 +250,8 @@ class LiveMonitor implements Monitor
         } catch (Throwable $e) {
             $httpCode = null;
             $responseMs = null;
+            $htmlBody = null;
+            $feedBody = null;
             $error = $this->formatExceptionMessage($e);
         }
 
@@ -232,7 +271,10 @@ class LiveMonitor implements Monitor
             return in_array($httpCode, self::TRANSIENT_HTTP_CODES, true);
         }
 
-        if ($error !== null && str_contains($error, 'DNS gagal')) {
+        if ($error !== null && (
+            str_contains($error, 'DNS gagal')
+            || str_starts_with($error, 'Diblokir kebijakan keamanan')
+        )) {
             return false;
         }
 
@@ -245,7 +287,11 @@ class LiveMonitor implements Monitor
             return in_array($httpCode, self::SOFT_RATE_LIMIT_HTTP_CODES, true);
         }
 
-        if ($error !== null && (str_contains($error, 'DNS gagal') || str_contains($error, 'SSL'))) {
+        if ($error !== null && (
+            str_contains($error, 'DNS gagal')
+            || str_contains($error, 'SSL')
+            || str_starts_with($error, 'Diblokir kebijakan keamanan')
+        )) {
             return false;
         }
 
@@ -403,10 +449,18 @@ class LiveMonitor implements Monitor
     private function attemptMultiLayerFallback(Instansi $instansi, string $htmlBody, ?array $preDiscoveredUrls = null): array
     {
         // Layer 3: Auto-discovered <link rel="alternate" type="application/rss+xml"> or sitemap in <head>
-        $discoveredUrls = $preDiscoveredUrls ?? HtmlMetaParser::discoverFeedUrls($htmlBody, $instansi->url);
+        // Hanya izinkan kandidat feed dari situs yang sama (anti second-order SSRF / feed_url poisoning)
+        $discoveredUrls = array_values(array_filter(
+            $preDiscoveredUrls ?? HtmlMetaParser::discoverFeedUrls($htmlBody, $instansi->url),
+            static fn (string $u): bool => HtmlMetaParser::isSameSite($u, $instansi->url)
+        ));
+
         foreach (array_slice($discoveredUrls, 0, 2) as $discoveredUrl) {
             try {
-                $resp = $this->httpClient(4)->get($discoveredUrl);
+                $resp = $this->guardedClient($discoveredUrl, 4)->get($discoveredUrl);
+                OutboundUrlGuard::assertPublicPeer($resp);
+                OutboundUrlGuard::assertResponseSize($resp);
+
                 if ($resp->successful()) {
                     $detected = ContentFreshnessParser::detectWithSource(
                         $resp->body(),
@@ -486,23 +540,52 @@ class LiveMonitor implements Monitor
         return $request;
     }
 
+    /**
+     * @throws UnsafeUrlException
+     */
+    public function guardedClient(string $url, ?int $timeoutSeconds = null): PendingRequest
+    {
+        return $this->httpClient($timeoutSeconds)
+            ->withOptions(OutboundUrlGuard::guzzleOptions($url));
+    }
+
     public function formatExceptionMessage(Throwable $e): string
     {
-        $msg = $e->getMessage();
-        if (str_contains(strtolower($msg), 'timed out') || str_contains(strtolower($msg), 'timeout')) {
-            $timeout = (int) config('monitoring.timeout', 12);
+        $unsafe = self::findUnsafeUrlException($e);
+        if ($unsafe !== null) {
+            Log::warning('Outbound monitoring request diblokir kebijakan keamanan', [
+                'reason' => $unsafe->getMessage(),
+            ]);
 
-            return "Timeout {$timeout} detik";
+            return 'Diblokir kebijakan keamanan: '.$unsafe->getMessage();
         }
 
-        if (str_contains(strtolower($msg), 'could not resolve host')) {
-            return 'Domain tidak ditemukan (DNS gagal)';
+        Log::warning('Monitoring request mengalami kegagalan jaringan', [
+            'exception' => $e::class,
+            'message' => $e->getMessage(),
+        ]);
+
+        $msg = strtolower($e->getMessage());
+
+        return match (true) {
+            str_contains($msg, 'timed out'), str_contains($msg, 'timeout') => 'Timeout '.(int) config('monitoring.timeout', 14).' detik',
+            str_contains($msg, 'could not resolve host') => 'Domain tidak ditemukan (DNS gagal)',
+            str_contains($msg, 'ssl'), str_contains($msg, 'certificate') => 'Kendala sertifikat SSL/TLS',
+            str_contains($msg, 'connection refused'), str_contains($msg, 'failed to connect') => 'Koneksi ditolak server',
+            default => 'Koneksi jaringan gagal',
+        };
+    }
+
+    private static function findUnsafeUrlException(Throwable $e): ?UnsafeUrlException
+    {
+        $cursor = $e;
+        while ($cursor !== null) {
+            if ($cursor instanceof UnsafeUrlException) {
+                return $cursor;
+            }
+            $cursor = $cursor->getPrevious();
         }
 
-        if (str_contains(strtolower($msg), 'ssl') || str_contains(strtolower($msg), 'certificate')) {
-            return 'Kendala sertifikat SSL/TLS';
-        }
-
-        return mb_substr($msg, 0, 190);
+        return null;
     }
 }

@@ -7,8 +7,16 @@ use Throwable;
 
 class FeedParser
 {
+    public const MAX_PARSE_BYTES = 2_000_000;
+
+    private const MAX_DATE_CANDIDATES = 200;
+
     public static function parse(string $xml): ?CarbonImmutable
     {
+        if (strlen($xml) > self::MAX_PARSE_BYTES) {
+            $xml = substr($xml, 0, self::MAX_PARSE_BYTES);
+        }
+
         $trimmed = trim($xml);
         if ($trimmed === '' || ! str_contains($trimmed, '<')) {
             return null;
@@ -18,7 +26,8 @@ class FeedParser
 
         // Regex extraction for <pubDate>, <updated>, <published>, <dc:date>
         if (preg_match_all('/<(?:pubDate|updated|published|dc:date)[^>]*>([^<]+)<\/(?:pubDate|updated|published|dc:date)>/i', $trimmed, $matches)) {
-            foreach ($matches[1] as $rawDate) {
+            $uniqueDates = array_slice(array_values(array_unique($matches[1])), 0, self::MAX_DATE_CANDIDATES);
+            foreach ($uniqueDates as $rawDate) {
                 $parsed = self::tryParseDate(trim(html_entity_decode($rawDate, ENT_QUOTES | ENT_XML1, 'UTF-8')));
                 if ($parsed !== null) {
                     $candidates[] = $parsed;

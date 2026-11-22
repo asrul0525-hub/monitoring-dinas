@@ -4,12 +4,16 @@ namespace App\Monitoring;
 
 use App\Jobs\CheckInstansiJob;
 use App\Models\Instansi;
+use App\Monitoring\Parsers\NextJsActionExtractor;
+use App\Monitoring\Security\OutboundUrlGuard;
+use App\Monitoring\Security\UnsafeUrlException;
 use Carbon\CarbonInterface;
 use Closure;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\Client\Pool;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 
 class BatchMonitorRunner
@@ -145,119 +149,200 @@ class BatchMonitorRunner
         );
 
         $startTimes = [];
-
-        $responses = Http::pool(function (Pool $pool) use ($chunk, $timeout, $connectTimeout, $verifySsl, $userAgent, $at, &$startTimes) {
-            foreach ($chunk as $instansi) {
-                $id = $instansi->id;
-                $startTimes[$id] = hrtime(true);
-
-                $req = $pool->as("main_{$id}")
-                    ->timeout($timeout)
-                    ->connectTimeout($connectTimeout)
-                    ->withUserAgent($userAgent)
-                    ->withHeaders(LiveMonitor::defaultBrowserHeaders());
-
-                if (! $verifySsl) {
-                    $req = $req->withoutVerifying();
-                }
-
-                $req->get($instansi->url);
-
-                // Hanya unduh feed_url secara paralel jika konten perlu disegarkan (Smart Feed Caching)
-                if ($instansi->feed_url && LiveMonitor::shouldRefreshContentFeed($instansi, $at)) {
-                    $feedReq = $pool->as("feed_{$id}")
-                        ->timeout(min(6, $timeout))
-                        ->connectTimeout($connectTimeout)
-                        ->withUserAgent($userAgent);
-
-                    if (! $verifySsl) {
-                        $feedReq = $feedReq->withoutVerifying();
-                    }
-
-                    $feedReq->get($instansi->feed_url);
-                }
-            }
-        });
+        $blockedErrors = [];
+        $mainOptionsById = [];
+        $feedOptionsById = [];
 
         foreach ($chunk as $instansi) {
             $id = $instansi->id;
-            $mainResult = $responses["main_{$id}"] ?? null;
-            $feedResult = $responses["feed_{$id}"] ?? null;
 
-            $httpCode = null;
-            $responseMs = null;
-            $htmlBody = null;
-            $headers = [];
-            $feedBody = null;
-            $error = null;
-
-            if ($mainResult instanceof Response) {
-                $httpCode = $mainResult->status();
-                $transferTime = $mainResult->transferStats?->getTransferTime();
-                $elapsedMs = $transferTime !== null
-                    ? (int) round($transferTime * 1000)
-                    : (int) round((hrtime(true) - ($startTimes[$id] ?? hrtime(true))) / 1_000_000);
-                $responseMs = max(1, $elapsedMs);
-                $headers = $mainResult->headers();
-
-                if ($httpCode === 200) {
-                    $htmlBody = $mainResult->body();
-                    if ($feedResult instanceof Response && $feedResult->successful()) {
-                        $feedBody = $feedResult->body();
-                    }
-                } elseif ($httpCode === 403) {
-                    $fallback = \App\Monitoring\Parsers\NextJsActionExtractor::fetchCleanHtml($instansi->url);
-                    if ($fallback !== null) {
-                        $httpCode = 200;
-                        $htmlBody = $fallback;
-                        $error = null;
-                    } else {
-                        $error = 'Terproteksi WAF / CDN (HTTP 403)';
-                    }
-                } else {
-                    $error = "HTTP {$httpCode}";
-                }
-            } elseif ($mainResult instanceof Throwable) {
-                $error = $liveMonitor->formatExceptionMessage($mainResult);
-            } else {
-                $error = 'Koneksi jaringan gagal';
-            }
-
-            // Hanya jadwalkan verifikasi ulang jika gagal dengan kode HTTP transien (misal 503/502)
-            // atau jika terkena timeout pada website yang sebelumnya TIDAK berstatus Tidak Aktif,
-            // sehingga website mati yang sudah Tidak Aktif tidak menahan waktu tunggu 2x.
-            $shouldRetryInBatch = LiveMonitor::isTransientFailure($httpCode, $error)
-                && ($httpCode !== null || $instansi->status !== \App\Enums\Status::TidakAktif);
-
-            if ($shouldRetryInBatch) {
-                $deferredRetries[] = [
-                    'instansi' => $instansi,
-                    'attempt' => [
-                        'http_code' => $httpCode,
-                        'response_ms' => $responseMs,
-                        'html_body' => $htmlBody,
-                        'headers' => $headers,
-                        'feed_body' => $feedBody,
-                        'error' => $error,
-                    ],
-                ];
+            try {
+                $mainOptionsById[$id] = OutboundUrlGuard::guzzleOptions($instansi->url);
+            } catch (UnsafeUrlException $e) {
+                $blockedErrors[$id] = $liveMonitor->formatExceptionMessage($e);
 
                 continue;
             }
 
-            $liveMonitor->recordCheckResult(
-                $instansi,
-                $httpCode,
-                $responseMs,
-                $htmlBody,
-                $headers,
-                $feedBody,
-                $error,
-                $at
-            );
+            if ($instansi->feed_url && LiveMonitor::shouldRefreshContentFeed($instansi, $at)) {
+                try {
+                    $feedOptionsById[$id] = OutboundUrlGuard::guzzleOptions($instansi->feed_url);
+                } catch (UnsafeUrlException $e) {
+                    Log::warning('Batch feed URL diblokir kebijakan keamanan', [
+                        'instansi_id' => $id,
+                        'feed_url' => $instansi->feed_url,
+                        'reason' => $e->getMessage(),
+                    ]);
+                }
+            }
+        }
 
-            if ($onProgress) {
-                $onProgress($instansi);
+        $responses = $mainOptionsById === []
+            ? []
+            : Http::pool(function (Pool $pool) use ($chunk, $timeout, $connectTimeout, $verifySsl, $userAgent, $mainOptionsById, $feedOptionsById, &$startTimes) {
+                foreach ($chunk as $instansi) {
+                    $id = $instansi->id;
+                    if (! isset($mainOptionsById[$id])) {
+                        continue;
+                    }
+
+                    $startTimes[$id] = hrtime(true);
+
+                    $req = $pool->as("main_{$id}")
+                        ->timeout($timeout)
+                        ->connectTimeout($connectTimeout)
+                        ->withUserAgent($userAgent)
+                        ->withHeaders(LiveMonitor::defaultBrowserHeaders())
+                        ->withOptions($mainOptionsById[$id]);
+
+                    if (! $verifySsl) {
+                        $req = $req->withoutVerifying();
+                    }
+
+                    $req->get($instansi->url);
+
+                    // Hanya unduh feed_url secara paralel jika konten perlu disegarkan dan lolos SSRF guard
+                    if (isset($feedOptionsById[$id]) && $instansi->feed_url) {
+                        $feedReq = $pool->as("feed_{$id}")
+                            ->timeout(min(6, $timeout))
+                            ->connectTimeout($connectTimeout)
+                            ->withUserAgent($userAgent)
+                            ->withOptions($feedOptionsById[$id]);
+
+                        if (! $verifySsl) {
+                            $feedReq = $feedReq->withoutVerifying();
+                        }
+
+                        $feedReq->get($instansi->feed_url);
+                    }
+                }
+            });
+
+        foreach ($chunk as $instansi) {
+            try {
+                $id = $instansi->id;
+
+                if (isset($blockedErrors[$id])) {
+                    $liveMonitor->recordCheckResult(
+                        $instansi,
+                        null,
+                        null,
+                        null,
+                        [],
+                        null,
+                        $blockedErrors[$id],
+                        $at
+                    );
+
+                    if ($onProgress) {
+                        $onProgress($instansi);
+                    }
+
+                    continue;
+                }
+
+                $mainResult = $responses["main_{$id}"] ?? null;
+                $feedResult = $responses["feed_{$id}"] ?? null;
+
+                $httpCode = null;
+                $responseMs = null;
+                $htmlBody = null;
+                $headers = [];
+                $feedBody = null;
+                $error = null;
+
+                if ($mainResult instanceof Response) {
+                    try {
+                        OutboundUrlGuard::assertPublicPeer($mainResult);
+                        OutboundUrlGuard::assertResponseSize($mainResult);
+
+                        $httpCode = $mainResult->status();
+                        $transferTime = $mainResult->transferStats?->getTransferTime();
+                        $elapsedMs = $transferTime !== null
+                            ? (int) round($transferTime * 1000)
+                            : (int) round((hrtime(true) - ($startTimes[$id] ?? hrtime(true))) / 1_000_000);
+                        $responseMs = max(1, $elapsedMs);
+                        $headers = $mainResult->headers();
+
+                        if ($httpCode === 200) {
+                            $htmlBody = $mainResult->body();
+                            if ($feedResult instanceof Response && $feedResult->successful()) {
+                                try {
+                                    OutboundUrlGuard::assertPublicPeer($feedResult);
+                                    OutboundUrlGuard::assertResponseSize($feedResult);
+                                    $feedBody = $feedResult->body();
+                                } catch (UnsafeUrlException $feedEx) {
+                                    Log::warning('Batch respons feed ditolak kebijakan keamanan', [
+                                        'instansi_id' => $id,
+                                        'reason' => $feedEx->getMessage(),
+                                    ]);
+                                }
+                            }
+                        } elseif ($httpCode === 403) {
+                            $fallback = app()->runningUnitTests()
+                                ? null
+                                : NextJsActionExtractor::fetchCleanHtml($instansi->url, verifySsl: $verifySsl);
+                            if ($fallback !== null) {
+                                $httpCode = 200;
+                                $htmlBody = $fallback;
+                                $error = null;
+                            } else {
+                                $error = 'Terproteksi WAF / CDN (HTTP 403)';
+                            }
+                        } else {
+                            $error = "HTTP {$httpCode}";
+                        }
+                    } catch (UnsafeUrlException $e) {
+                        $httpCode = null;
+                        $responseMs = null;
+                        $htmlBody = null;
+                        $feedBody = null;
+                        $error = $liveMonitor->formatExceptionMessage($e);
+                    }
+                } elseif ($mainResult instanceof Throwable) {
+                    $error = $liveMonitor->formatExceptionMessage($mainResult);
+                } else {
+                    $error = 'Koneksi jaringan gagal';
+                }
+
+                // Hanya jadwalkan verifikasi ulang jika gagal dengan kode HTTP transien (misal 503/502)
+                // atau jika terkena timeout pada website yang sebelumnya TIDAK berstatus Tidak Aktif,
+                // sehingga website mati yang sudah Tidak Aktif tidak menahan waktu tunggu 2x.
+                $shouldRetryInBatch = LiveMonitor::isTransientFailure($httpCode, $error)
+                    && ($httpCode !== null || $instansi->status !== \App\Enums\Status::TidakAktif);
+
+                if ($shouldRetryInBatch) {
+                    $deferredRetries[] = [
+                        'instansi' => $instansi,
+                        'attempt' => [
+                            'http_code' => $httpCode,
+                            'response_ms' => $responseMs,
+                            'html_body' => $htmlBody,
+                            'headers' => $headers,
+                            'feed_body' => $feedBody,
+                            'error' => $error,
+                        ],
+                    ];
+
+                    continue;
+                }
+
+                $liveMonitor->recordCheckResult(
+                    $instansi,
+                    $httpCode,
+                    $responseMs,
+                    $htmlBody,
+                    $headers,
+                    $feedBody,
+                    $error,
+                    $at
+                );
+
+                if ($onProgress) {
+                    $onProgress($instansi);
+                }
+            } catch (Throwable $e) {
+                report($e);
             }
         }
     }
@@ -276,55 +361,60 @@ class BatchMonitorRunner
         ?Closure $onProgress = null
     ): void {
         $retryTimeout = max(15, (int) config('monitoring.timeout', 14));
+        $verifySsl = (bool) config('monitoring.verify_ssl', false);
 
         foreach ($deferredRetries as $item) {
-            /** @var Instansi $instansi */
-            $instansi = $item['instansi'];
-            $initial = $item['attempt'];
+            try {
+                /** @var Instansi $instansi */
+                $instansi = $item['instansi'];
+                $initial = $item['attempt'];
 
-            LiveMonitor::waitBeforeRetry(1500);
-            $verified = $liveMonitor->performSingleFetch($instansi, $retryTimeout, $at, forceSkipFeed: true);
-
-            // Jika percobaan verifikasi pertama masih terkena 503 atau Timeout,
-            // gunakan fallback koneksi cURL mandiri yang bersih dengan batas 15 detik
-            if (
-                $verified['http_code'] !== 200
-                && ! app()->runningUnitTests()
-                && LiveMonitor::isSoftTransientFailure($verified['http_code'], $verified['error'])
-            ) {
                 LiveMonitor::waitBeforeRetry(1500);
-                $curlStartNs = hrtime(true);
-                $cleanHtml = \App\Monitoring\Parsers\NextJsActionExtractor::fetchCleanHtml($instansi->url, timeout: 15);
-                if ($cleanHtml !== null) {
-                    $elapsedMs = max(1, (int) round((hrtime(true) - $curlStartNs) / 1_000_000));
-                    $verified = [
-                        'http_code' => 200,
-                        'response_ms' => $elapsedMs,
-                        'html_body' => $cleanHtml,
-                        'headers' => [],
-                        'feed_body' => null,
-                        'error' => null,
-                    ];
+                $verified = $liveMonitor->performSingleFetch($instansi, $retryTimeout, $at, forceSkipFeed: true);
+
+                // Jika percobaan verifikasi pertama masih terkena 503 atau Timeout,
+                // gunakan fallback koneksi cURL mandiri yang bersih dengan batas 15 detik
+                if (
+                    $verified['http_code'] !== 200
+                    && ! app()->runningUnitTests()
+                    && LiveMonitor::isSoftTransientFailure($verified['http_code'], $verified['error'])
+                ) {
+                    LiveMonitor::waitBeforeRetry(1500);
+                    $curlStartNs = hrtime(true);
+                    $cleanHtml = NextJsActionExtractor::fetchCleanHtml($instansi->url, timeout: 15, verifySsl: $verifySsl);
+                    if ($cleanHtml !== null) {
+                        $elapsedMs = max(1, (int) round((hrtime(true) - $curlStartNs) / 1_000_000));
+                        $verified = [
+                            'http_code' => 200,
+                            'response_ms' => $elapsedMs,
+                            'html_body' => $cleanHtml,
+                            'headers' => [],
+                            'feed_body' => null,
+                            'error' => null,
+                        ];
+                    }
                 }
-            }
 
-            $final = ($verified['http_code'] !== null || $initial['http_code'] === null)
-                ? $verified
-                : $initial;
+                $final = ($verified['http_code'] !== null || $initial['http_code'] === null)
+                    ? $verified
+                    : $initial;
 
-            $liveMonitor->recordCheckResult(
-                $instansi,
-                $final['http_code'],
-                $final['response_ms'],
-                $final['html_body'],
-                $final['headers'],
-                $final['feed_body'],
-                $final['error'],
-                $at
-            );
+                $liveMonitor->recordCheckResult(
+                    $instansi,
+                    $final['http_code'],
+                    $final['response_ms'],
+                    $final['html_body'],
+                    $final['headers'],
+                    $final['feed_body'],
+                    $final['error'],
+                    $at
+                );
 
-            if ($onProgress) {
-                $onProgress($instansi);
+                if ($onProgress) {
+                    $onProgress($instansi);
+                }
+            } catch (Throwable $e) {
+                report($e);
             }
         }
     }
