@@ -21,7 +21,7 @@ class NextJsActionExtractor
             || str_contains($html, '<APM_DO_NOT_TOUCH>');
     }
 
-    public static function fetchCleanHtml(string $url, int $timeout = 8, bool $verifySsl = false): ?string
+    public static function fetchCleanHtml(string $url, int $timeout = 8, bool $verifySsl = true): ?string
     {
         $maxBytes = OutboundUrlGuard::maxBodyBytes();
         $currentUrl = $url;
@@ -70,9 +70,21 @@ class NextJsActionExtractor
         return null;
     }
 
-    public static function extractLatestDate(string $html, string $pageUrl, int $timeout = 6, bool $verifySsl = false): ?CarbonImmutable
+    public static function extractLatestDate(string $html, string $pageUrl, int $timeout = 6, bool $verifySsl = true): ?CarbonImmutable
     {
         if (! self::isNextJsAppRouterPage($html)) {
+            return null;
+        }
+
+        // Opt-in ketat per host: hanya panggil Next.js Server Actions jika host & ID action terdaftar di config
+        $host = strtolower(rtrim((string) parse_url($pageUrl, PHP_URL_HOST), '.'));
+        $allowlistMap = (array) config('monitoring.nextjs_actions', []);
+        $allowedActions = array_values(array_filter(
+            (array) ($allowlistMap[$host] ?? []),
+            'is_string'
+        ));
+
+        if ($allowedActions === []) {
             return null;
         }
 
@@ -124,14 +136,15 @@ class NextJsActionExtractor
                 }
             }
 
-            if ($actionIds === []) {
+            $permittedIds = array_values(array_intersect(array_keys($actionIds), $allowedActions));
+            if ($permittedIds === []) {
                 return null;
             }
 
-            // 2. Invoke discovered Next.js Server Actions concurrently using hardened curl_multi
+            // 2. Invoke ONLY explicitly allowlisted Next.js Server Actions concurrently
             $actionPayloads = self::curlMultiPostActions(
                 $pageUrl,
-                array_slice(array_keys($actionIds), 0, 15),
+                array_slice($permittedIds, 0, 15),
                 $timeout,
                 $verifySsl,
                 self::USER_AGENT

@@ -2,11 +2,13 @@
 
 namespace App\Providers;
 
+use App\Models\User;
 use App\Monitoring\FakeMonitor;
 use App\Monitoring\LiveMonitor;
 use App\Monitoring\Monitor;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Vite;
 use Illuminate\Support\ServiceProvider;
@@ -33,6 +35,9 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         Vite::prefetch(concurrency: 3);
+
+        Gate::define('manage-instansi', static fn (User $user): bool => $user->role === User::ROLE_ADMIN);
+        Gate::define('run-checks', static fn (User $user): bool => in_array($user->role, [User::ROLE_ADMIN, User::ROLE_OPERATOR], true));
 
         RateLimiter::for('cek-semua', static fn (Request $request) => Limit::perMinutes(10, 1)->by('global'));
 

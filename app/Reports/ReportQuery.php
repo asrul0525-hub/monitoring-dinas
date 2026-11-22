@@ -33,7 +33,21 @@ class ReportQuery
         ?Status $status,
         ?string $kategori = null,
     ): Collection {
-        $query = Instansi::query()->orderBy('nama');
+        $latest = static fn (string $column) => Check::query()
+            ->select($column)
+            ->whereColumn('instansi_id', 'instansi.id')
+            ->where('checked_at', '<=', $sampai)
+            ->orderByDesc('checked_at')
+            ->orderByDesc('id')
+            ->limit(1);
+
+        $query = Instansi::query()
+            ->select('instansi.*')
+            ->addSelect([
+                'end_status' => $latest('status'),
+                'last_content_date' => $latest('content_date')->whereNotNull('content_date'),
+            ])
+            ->orderBy('nama');
 
         if ($instansiIds !== []) {
             $query->whereIn('id', $instansiIds);
@@ -50,44 +64,42 @@ class ReportQuery
         }
 
         $ids = $instansis->pluck('id')->all();
+        $prefix = StatusCalculator::TOLERATED_TRANSIENT_PREFIX.'%';
+        $onlineExpr = 'CASE WHEN error LIKE ? THEN 1 WHEN http_code = 200 AND error IS NULL THEN 1 WHEN http_code = 403 THEN 1 ELSE 0 END';
 
-        $allChecksUpToEnd = Check::query()
+        $stats = Check::query()
+            ->selectRaw("instansi_id, COUNT(*) AS total, SUM({$onlineExpr}) AS ok, AVG(response_ms) AS avg_ms", [$prefix])
             ->whereIn('instansi_id', $ids)
-            ->where('checked_at', '<=', $sampai)
-            ->orderByDesc('checked_at')
-            ->orderByDesc('id')
+            ->whereBetween('checked_at', [$dari, $sampai])
+            ->groupBy('instansi_id')
             ->get()
-            ->groupBy('instansi_id');
+            ->keyBy('instansi_id');
 
-        $rows = $instansis->map(function (Instansi $instansi) use ($allChecksUpToEnd, $dari, $sampai): array {
-            /** @var Collection<int, Check> $checksUpToEnd */
-            $checksUpToEnd = $allChecksUpToEnd->get($instansi->id, collect());
+        $tz = (string) config('app.timezone', 'UTC');
+        $sampaiStartOfDay = CarbonImmutable::instance($sampai)->startOfDay();
 
-            $periodChecks = $checksUpToEnd->filter(
-                fn (Check $c) => $c->checked_at !== null && $c->checked_at->greaterThanOrEqualTo($dari)
-            );
+        $rows = $instansis->map(function (Instansi $instansi) use ($stats, $sampaiStartOfDay, $tz): array {
+            $stat = $stats->get($instansi->id);
+            $total = (int) ($stat->total ?? 0);
+            $ok = (int) ($stat->ok ?? 0);
 
-            $total = $periodChecks->count();
-            $ok = $periodChecks->filter(fn (Check $c) => StatusCalculator::isCheckOnline($c->http_code, $c->error))->count();
             $uptimePct = $total > 0 ? round(($ok / $total) * 100, 1) : null;
-            $downtimeCount = $periodChecks->filter(fn (Check $c) => ! StatusCalculator::isCheckOnline($c->http_code, $c->error))->count();
-
-            $withResponse = $periodChecks->whereNotNull('response_ms');
-            $avgResponseMs = $withResponse->isNotEmpty()
-                ? (int) round((float) $withResponse->avg('response_ms'))
+            $downtimeCount = $total - $ok;
+            $avgResponseMs = ($stat !== null && $stat->avg_ms !== null)
+                ? (int) round((float) $stat->avg_ms)
                 : null;
 
-            /** @var ?Check $latestUpToEnd */
-            $latestUpToEnd = $checksUpToEnd->first();
-            $endStatus = $latestUpToEnd?->status?->value;
-
-            /** @var ?Check $latestWithContent */
-            $latestWithContent = $checksUpToEnd->first(fn (Check $c) => $c->content_date !== null);
-            $contentDate = $latestWithContent?->content_date;
+            $rawContentDate = $instansi->getAttribute('last_content_date');
+            $contentDate = is_string($rawContentDate) && $rawContentDate !== ''
+                ? CarbonImmutable::parse($rawContentDate, $tz)
+                : null;
 
             $daysSinceUpdate = $contentDate !== null
-                ? (int) max(0, CarbonImmutable::instance($contentDate)->startOfDay()->diffInDays(CarbonImmutable::instance($sampai)->startOfDay()))
+                ? (int) max(0, $contentDate->startOfDay()->diffInDays($sampaiStartOfDay))
                 : null;
+
+            $rawEndStatus = $instansi->getAttribute('end_status');
+            $endStatus = is_string($rawEndStatus) && $rawEndStatus !== '' ? $rawEndStatus : null;
 
             return [
                 'instansiId' => $instansi->id,

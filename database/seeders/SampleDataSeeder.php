@@ -28,6 +28,7 @@ class SampleDataSeeder extends Seeder
                 ['email' => $adminEmail],
                 [
                     'name' => 'Admin Diskominfo',
+                    'role' => User::ROLE_ADMIN,
                     'password' => Hash::make($samplePassword),
                     'email_verified_at' => now(),
                     'alerts_seen_at' => now()->subDays(2),

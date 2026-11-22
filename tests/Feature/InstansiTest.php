@@ -117,7 +117,7 @@ it('mengubah data instansi yang ada', function () {
         ->and($instansi->feed_url)->toBeNull();
 });
 
-it('menghapus instansi beserta riwayatnya dan detailnya menjadi 404', function () {
+it('menghapus instansi secara soft-delete sambil menjaga riwayat audit dan detailnya menjadi 404', function () {
     $user = User::factory()->create();
     $instansi = Instansi::factory()->has(Check::factory()->count(4))->create();
 
@@ -126,7 +126,8 @@ it('menghapus instansi beserta riwayatnya dan detailnya menjadi 404', function (
         ->assertRedirect('/instansi');
 
     expect(Instansi::find($instansi->id))->toBeNull()
-        ->and(Check::where('instansi_id', $instansi->id)->count())->toBe(0);
+        ->and(Instansi::withTrashed()->find($instansi->id))->not->toBeNull()
+        ->and(Check::where('instansi_id', $instansi->id)->count())->toBe(4);
 
     $this->actingAs($user)
         ->get("/instansi/{$instansi->id}")

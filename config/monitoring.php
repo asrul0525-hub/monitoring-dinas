@@ -4,7 +4,7 @@ return [
     'driver' => env('MONITOR_DRIVER', 'live'),
     'timeout' => (int) env('MONITOR_TIMEOUT', 14),
     'connect_timeout' => (int) env('MONITOR_CONNECT_TIMEOUT', 6),
-    'verify_ssl' => (bool) env('MONITOR_VERIFY_SSL', false),
+    'verify_ssl' => (bool) env('MONITOR_VERIFY_SSL', true),
     'user_agent' => env(
         'MONITOR_USER_AGENT',
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
@@ -15,6 +15,18 @@ return [
     'allowed_ports' => [80, 443, 8080, 8443],
     'max_body_bytes' => (int) env('MONITOR_MAX_BODY_BYTES', 3 * 1024 * 1024),
     'max_batch_seconds' => (int) env('MONITOR_MAX_BATCH_SECONDS', 900),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Next.js Server Actions Allowlist (Opt-In)
+    |--------------------------------------------------------------------------
+    |
+    | Hanya host dan ID action read-only yang terdaftar secara eksplisit di sini
+    | yang boleh dipanggil otomatis oleh NextJsActionExtractor.
+    | Contoh: 'hsu.bps.go.id' => ['40abcdef...']
+    |
+    */
+    'nextjs_actions' => [],
 
     /*
     |--------------------------------------------------------------------------

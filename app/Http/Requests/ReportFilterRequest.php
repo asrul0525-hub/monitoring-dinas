@@ -6,6 +6,7 @@ use App\Enums\Status;
 use App\Models\Instansi;
 use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Validation\Validator;
 
 class ReportFilterRequest extends FormRequest
 {
@@ -38,9 +39,27 @@ class ReportFilterRequest extends FormRequest
             'instansi' => ['nullable', 'array'],
             'instansi.*' => ['integer'],
             'kategori' => ['nullable', 'string'],
-            'dari' => ['required', 'date', 'before_or_equal:sampai'],
-            'sampai' => ['required', 'date'],
+            'dari' => ['required', 'date_format:Y-m-d', 'after_or_equal:2020-01-01', 'before_or_equal:sampai'],
+            'sampai' => ['required', 'date_format:Y-m-d'],
             'status' => ['nullable', 'string'],
+        ];
+    }
+
+    /**
+     * @return array<int, callable(Validator): void>
+     */
+    public function after(): array
+    {
+        return [
+            function (Validator $validator): void {
+                if ($validator->errors()->isNotEmpty()) {
+                    return;
+                }
+
+                if ($this->dariDate()->diffInDays($this->sampaiDate()) > 366) {
+                    $validator->errors()->add('sampai', 'Rentang laporan maksimal 1 tahun (366 hari).');
+                }
+            },
         ];
     }
 

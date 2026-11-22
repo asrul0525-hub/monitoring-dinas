@@ -6,6 +6,7 @@ use App\Enums\Status;
 use App\Http\Requests\InstansiRequest;
 use App\Models\Check;
 use App\Models\Instansi;
+use App\Monitoring\StatusCalculator;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -80,6 +81,7 @@ class InstansiController extends Controller
             'kategori' => $request->validated('kategori'),
             'url' => $request->validated('url'),
             'feed_url' => $request->validated('feed_url'),
+            'skip_tls_verify' => (bool) $request->validated('skip_tls_verify', false),
             'status' => null,
         ]);
 
@@ -88,12 +90,18 @@ class InstansiController extends Controller
 
     public function update(InstansiRequest $request, Instansi $instansi): RedirectResponse
     {
-        $instansi->update([
+        $payload = [
             'nama' => $request->validated('nama'),
             'kategori' => $request->validated('kategori'),
             'url' => $request->validated('url'),
             'feed_url' => $request->validated('feed_url'),
-        ]);
+        ];
+
+        if ($request->has('skip_tls_verify')) {
+            $payload['skip_tls_verify'] = (bool) $request->validated('skip_tls_verify');
+        }
+
+        $instansi->update($payload);
 
         return redirect()->route('instansi.index')->with('status', 'Data instansi berhasil diperbarui.');
     }
@@ -109,8 +117,7 @@ class InstansiController extends Controller
     {
         $now = CarbonImmutable::now();
 
-        $uptime7 = $this->calculateUptime($instansi->id, $now->subDays(7));
-        $uptime30 = $this->calculateUptime($instansi->id, $now->subDays(30));
+        [$uptime7, $uptime30] = $this->calculateUptimeWindow($instansi->id, $now);
 
         $startDay = $now->subDays(29)->startOfDay();
         $dailyChecks = Check::query()
@@ -165,26 +172,36 @@ class InstansiController extends Controller
         ]);
     }
 
-    private function calculateUptime(int $instansiId, CarbonImmutable $since): ?float
+    /**
+     * Agregasi tunggal uptime 7 dan 30 hari yang konsisten dengan StatusCalculator::isCheckOnline() dan ReportQuery.
+     *
+     * @return array{0: ?float, 1: ?float}
+     */
+    private function calculateUptimeWindow(int $instansiId, CarbonImmutable $now): array
     {
-        $total = Check::query()
+        $since7 = $now->subDays(7);
+        $since30 = $now->subDays(30);
+        $prefix = StatusCalculator::TOLERATED_TRANSIENT_PREFIX.'%';
+        $onlineExpr = 'CASE WHEN error LIKE ? THEN 1 WHEN http_code = 200 AND error IS NULL THEN 1 WHEN http_code = 403 THEN 1 ELSE 0 END';
+
+        $stats = Check::query()
             ->where('instansi_id', $instansiId)
-            ->where('checked_at', '>=', $since)
-            ->count();
+            ->where('checked_at', '>=', $since30)
+            ->selectRaw(
+                "COUNT(*) AS t30, SUM({$onlineExpr}) AS ok30, ".
+                'SUM(CASE WHEN checked_at >= ? THEN 1 ELSE 0 END) AS t7, '.
+                "SUM(CASE WHEN checked_at >= ? THEN {$onlineExpr} ELSE 0 END) AS ok7",
+                [$prefix, $since7, $since7, $prefix]
+            )
+            ->first();
 
-        if ($total === 0) {
-            return null;
-        }
+        $pct = static fn (mixed $ok, mixed $total): ?float => (int) $total > 0
+            ? round(((int) $ok / (int) $total) * 100, 1)
+            : null;
 
-        $ok = Check::query()
-            ->where('instansi_id', $instansiId)
-            ->where('checked_at', '>=', $since)
-            ->where(function ($q) {
-                $q->where(fn ($sub) => $sub->where('http_code', 200)->whereNull('error'))
-                    ->orWhere('http_code', 403);
-            })
-            ->count();
-
-        return round(($ok / $total) * 100, 1);
+        return [
+            $pct($stats?->ok7, $stats?->t7),
+            $pct($stats?->ok30, $stats?->t30),
+        ];
     }
 }

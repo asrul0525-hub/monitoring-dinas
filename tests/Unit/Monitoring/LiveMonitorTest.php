@@ -270,13 +270,13 @@ it('LiveMonitor menerapkan Opsi B (2-Strike Rule): toleransi 1x gagal 503 atau T
         ->and($instansi->status)->toBe(Status::Aktif)
         ->and($instansi->last_http_code)->toBe(200);
 
-    // 2. Strike 1 (503 sesaat): Ditoleransi, status tetap Aktif dan last_http_code tetap 200
+    // 2. Strike 1 (503 sesaat): Ditoleransi, status tetap Aktif sementara last_http_code mencatat kode asli (503)
     $check2 = $monitor->check($instansi, $t1);
     $instansi->refresh();
     expect($check2->status)->toBe(Status::Aktif)
         ->and($check2->error)->toContain('Toleransi 1x gangguan sesaat')
         ->and($instansi->status)->toBe(Status::Aktif)
-        ->and($instansi->last_http_code)->toBe(200)
+        ->and($instansi->last_http_code)->toBe(503)
         ->and($instansi->down_since)->toBeNull();
 
     // 3. Strike 2 (503 ke-2 berturut-turut): Divonis Tidak Aktif

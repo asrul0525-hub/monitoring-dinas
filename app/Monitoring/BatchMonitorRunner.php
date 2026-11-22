@@ -154,7 +154,6 @@ class BatchMonitorRunner
     ): void {
         $timeout = (int) config('monitoring.timeout', 14);
         $connectTimeout = (int) config('monitoring.connect_timeout', 6);
-        $verifySsl = (bool) config('monitoring.verify_ssl', false);
         $userAgent = (string) config(
             'monitoring.user_agent',
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
@@ -191,13 +190,14 @@ class BatchMonitorRunner
 
         $responses = $mainOptionsById === []
             ? []
-            : Http::pool(function (Pool $pool) use ($chunk, $timeout, $connectTimeout, $verifySsl, $userAgent, $mainOptionsById, $feedOptionsById, &$startTimes) {
+            : Http::pool(function (Pool $pool) use ($chunk, $timeout, $connectTimeout, $userAgent, $mainOptionsById, $feedOptionsById, &$startTimes) {
                 foreach ($chunk as $instansi) {
                     $id = $instansi->id;
                     if (! isset($mainOptionsById[$id])) {
                         continue;
                     }
 
+                    $instansiVerifySsl = LiveMonitor::shouldVerifySsl($instansi);
                     $startTimes[$id] = hrtime(true);
 
                     $req = $pool->as("main_{$id}")
@@ -207,7 +207,7 @@ class BatchMonitorRunner
                         ->withHeaders(LiveMonitor::defaultBrowserHeaders())
                         ->withOptions($mainOptionsById[$id]);
 
-                    if (! $verifySsl) {
+                    if (! $instansiVerifySsl) {
                         $req = $req->withoutVerifying();
                     }
 
@@ -221,7 +221,7 @@ class BatchMonitorRunner
                             ->withUserAgent($userAgent)
                             ->withOptions($feedOptionsById[$id]);
 
-                        if (! $verifySsl) {
+                        if (! $instansiVerifySsl) {
                             $feedReq = $feedReq->withoutVerifying();
                         }
 
@@ -293,7 +293,7 @@ class BatchMonitorRunner
                         } elseif ($httpCode === 403) {
                             $fallback = app()->runningUnitTests()
                                 ? null
-                                : NextJsActionExtractor::fetchCleanHtml($instansi->url, verifySsl: $verifySsl);
+                                : NextJsActionExtractor::fetchCleanHtml($instansi->url, verifySsl: LiveMonitor::shouldVerifySsl($instansi));
                             if ($fallback !== null) {
                                 $httpCode = 200;
                                 $htmlBody = $fallback;
@@ -378,7 +378,6 @@ class BatchMonitorRunner
         ?Closure $onProgress = null
     ): void {
         $retryTimeout = max(15, (int) config('monitoring.timeout', 14));
-        $verifySsl = (bool) config('monitoring.verify_ssl', false);
         $maxBatchSeconds = max(60, (int) config('monitoring.max_batch_seconds', 900));
 
         foreach ($deferredRetries as $item) {
@@ -404,7 +403,11 @@ class BatchMonitorRunner
                     ) {
                         LiveMonitor::waitBeforeRetry(1500);
                         $curlStartNs = hrtime(true);
-                        $cleanHtml = NextJsActionExtractor::fetchCleanHtml($instansi->url, timeout: 15, verifySsl: $verifySsl);
+                        $cleanHtml = NextJsActionExtractor::fetchCleanHtml(
+                            $instansi->url,
+                            timeout: 15,
+                            verifySsl: LiveMonitor::shouldVerifySsl($instansi)
+                        );
                         if ($cleanHtml !== null) {
                             $elapsedMs = max(1, (int) round((hrtime(true) - $curlStartNs) / 1_000_000));
                             $verified = [

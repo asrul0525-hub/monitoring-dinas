@@ -224,30 +224,52 @@ class HtmlMetaParser
 
     public static function resolveUrl(string $href, string $baseUrl): ?string
     {
-        if ($href === '' || str_starts_with($href, '#') || str_starts_with(strtolower($href), 'javascript:')) {
+        $href = trim(html_entity_decode($href, ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+        if ($href === '' || str_starts_with($href, '#')) {
             return null;
         }
 
-        if (str_starts_with($href, 'http://') || str_starts_with($href, 'https://')) {
-            return $href;
+        // Handle protocol-relative URLs (//example.com/path) before scheme check
+        $parsedBase = parse_url($baseUrl);
+        if (str_starts_with($href, '//')) {
+            if (! is_array($parsedBase) || empty($parsedBase['scheme'])) {
+                return null;
+            }
+            $baseScheme = strtolower((string) $parsedBase['scheme']);
+
+            return in_array($baseScheme, ['http', 'https'], true) ? $baseScheme.':'.$href : null;
         }
 
-        $parsedBase = parse_url($baseUrl);
+        $scheme = parse_url($href, PHP_URL_SCHEME);
+        if (is_string($scheme) && $scheme !== '') {
+            $lowerScheme = strtolower($scheme);
+            if (! in_array($lowerScheme, ['http', 'https'], true)) {
+                return null;
+            }
+
+            return $lowerScheme.substr($href, strlen($scheme));
+        }
+
         if (! is_array($parsedBase) || empty($parsedBase['scheme']) || empty($parsedBase['host'])) {
             return null;
         }
 
-        $origin = $parsedBase['scheme'].'://'.$parsedBase['host'].(isset($parsedBase['port']) ? ':'.$parsedBase['port'] : '');
-
-        if (str_starts_with($href, '//')) {
-            return $parsedBase['scheme'].':'.$href;
+        $baseScheme = strtolower((string) $parsedBase['scheme']);
+        if (! in_array($baseScheme, ['http', 'https'], true)) {
+            return null;
         }
+
+        $origin = $baseScheme.'://'.$parsedBase['host'].(isset($parsedBase['port']) ? ':'.$parsedBase['port'] : '');
 
         if (str_starts_with($href, '/')) {
             return $origin.$href;
         }
 
-        return $origin.'/'.ltrim($href, '/');
+        $basePath = (string) ($parsedBase['path'] ?? '/');
+        $lastSlash = strrpos($basePath, '/');
+        $dir = $lastSlash !== false ? substr($basePath, 0, $lastSlash) : '';
+
+        return $origin.$dir.'/'.ltrim($href, '/');
     }
 
     /**

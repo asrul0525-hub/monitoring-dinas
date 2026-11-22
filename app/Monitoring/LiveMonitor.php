@@ -139,7 +139,7 @@ class LiveMonitor implements Monitor
 
         $timeout = $timeoutSeconds ?? (int) config('monitoring.timeout', 14);
         $connectTimeout = (int) config('monitoring.connect_timeout', 6);
-        $verifySsl = (bool) config('monitoring.verify_ssl', false);
+        $verifySsl = self::shouldVerifySsl($instansi);
         $userAgent = (string) config(
             'monitoring.user_agent',
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
@@ -215,7 +215,7 @@ class LiveMonitor implements Monitor
                     }
                 }
             } else {
-                $response = $this->httpClient($timeout)
+                $response = $this->httpClient($timeout, $verifySsl)
                     ->withOptions($mainOptions)
                     ->get($instansi->url);
             }
@@ -469,7 +469,7 @@ class LiveMonitor implements Monitor
                 'last_checked_at' => $checkedAt,
                 'last_content_at' => $blacklistReason !== null ? null : ($contentDate ?? $fresh->last_content_at),
                 'last_response_ms' => $responseMs ?? ($isToleratedFirstStrike ? $fresh->last_response_ms : null),
-                'last_http_code' => $isToleratedFirstStrike ? 200 : $httpCode,
+                'last_http_code' => $httpCode,
                 'content_source' => $blacklistReason !== null ? null : (($httpCode === 200 || $isToleratedFirstStrike) ? $source : $fresh->content_source),
                 'down_since' => $downSince,
             ]);
@@ -493,9 +493,11 @@ class LiveMonitor implements Monitor
             static fn (string $u): bool => HtmlMetaParser::isSameSite($u, $instansi->url)
         ));
 
+        $verifySsl = self::shouldVerifySsl($instansi);
+
         foreach (array_slice($discoveredUrls, 0, 2) as $discoveredUrl) {
             try {
-                $resp = $this->guardedClient($discoveredUrl, 4)->get($discoveredUrl);
+                $resp = $this->guardedClient($discoveredUrl, 4, $verifySsl)->get($discoveredUrl);
                 OutboundUrlGuard::assertPublicPeer($resp);
                 OutboundUrlGuard::assertResponseSize($resp);
 
@@ -519,13 +521,13 @@ class LiveMonitor implements Monitor
             }
         }
 
-        // Layer 4: Next.js App Router / SPA Server Action extraction (e.g. *.bps.go.id)
+        // Layer 4: Next.js App Router / SPA Server Action extraction (opt-in allowlist)
         if (NextJsActionExtractor::isNextJsAppRouterPage($htmlBody)) {
             $nextDate = NextJsActionExtractor::extractLatestDate(
                 $htmlBody,
                 $instansi->url,
                 timeout: 5,
-                verifySsl: (bool) config('monitoring.verify_ssl', false)
+                verifySsl: $verifySsl
             );
             if ($nextDate !== null) {
                 return ['date' => $nextDate, 'source' => ContentSource::Dom, 'feed_url' => null];
@@ -556,11 +558,20 @@ class LiveMonitor implements Monitor
         ];
     }
 
-    public function httpClient(?int $timeoutSeconds = null): PendingRequest
+    public static function shouldVerifySsl(?Instansi $instansi = null): bool
     {
-        $timeout = $timeoutSeconds ?? (int) config('monitoring.timeout', 12);
+        if ($instansi !== null && (bool) $instansi->skip_tls_verify) {
+            return false;
+        }
+
+        return (bool) config('monitoring.verify_ssl', true);
+    }
+
+    public function httpClient(?int $timeoutSeconds = null, ?bool $verifySsl = null): PendingRequest
+    {
+        $timeout = $timeoutSeconds ?? (int) config('monitoring.timeout', 14);
         $connectTimeout = (int) config('monitoring.connect_timeout', 6);
-        $verifySsl = (bool) config('monitoring.verify_ssl', false);
+        $shouldVerify = $verifySsl ?? self::shouldVerifySsl();
         $userAgent = (string) config(
             'monitoring.user_agent',
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
@@ -571,7 +582,7 @@ class LiveMonitor implements Monitor
             ->withUserAgent($userAgent)
             ->withHeaders(self::defaultBrowserHeaders());
 
-        if (! $verifySsl) {
+        if (! $shouldVerify) {
             $request = $request->withoutVerifying();
         }
 
@@ -581,9 +592,9 @@ class LiveMonitor implements Monitor
     /**
      * @throws UnsafeUrlException
      */
-    public function guardedClient(string $url, ?int $timeoutSeconds = null): PendingRequest
+    public function guardedClient(string $url, ?int $timeoutSeconds = null, ?bool $verifySsl = null): PendingRequest
     {
-        return $this->httpClient($timeoutSeconds)
+        return $this->httpClient($timeoutSeconds, $verifySsl)
             ->withOptions(OutboundUrlGuard::guzzleOptions($url));
     }
 

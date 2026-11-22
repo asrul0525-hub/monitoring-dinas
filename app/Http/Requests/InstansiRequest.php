@@ -12,7 +12,7 @@ class InstansiRequest extends FormRequest
 {
     public function authorize(): bool
     {
-        return true;
+        return $this->user()?->can('manage-instansi') ?? false;
     }
 
     protected function prepareForValidation(): void
@@ -47,7 +47,7 @@ class InstansiRequest extends FormRequest
         $ignoreId = is_object($instansi) ? $instansi->id : $instansi;
 
         return [
-            'nama' => ['required', 'string', 'max:255'],
+            'nama' => ['required', 'string', 'max:255', 'not_regex:/^[=+\-@\t\r]/'],
             'kategori' => ['required', 'string', Rule::in(Instansi::KATEGORI_KEYS)],
             'url' => [
                 'required',
@@ -58,6 +58,7 @@ class InstansiRequest extends FormRequest
                 Rule::unique('instansi', 'url')->ignore($ignoreId),
             ],
             'feed_url' => ['nullable', 'string', 'url:http,https', 'max:255', new PublicHttpUrl],
+            'skip_tls_verify' => ['sometimes', 'boolean'],
         ];
     }
 
@@ -68,6 +69,7 @@ class InstansiRequest extends FormRequest
     {
         return [
             'nama.required' => 'Nama instansi wajib diisi.',
+            'nama.not_regex' => 'Nama instansi tidak boleh diawali karakter formula (=, +, -, @).',
             'kategori.required' => 'Kategori instansi wajib dipilih.',
             'kategori.in' => 'Kategori instansi tidak valid.',
             'url.required' => 'URL website wajib diisi.',

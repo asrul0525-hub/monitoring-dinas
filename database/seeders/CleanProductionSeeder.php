@@ -45,6 +45,7 @@ class CleanProductionSeeder extends Seeder
             ['email' => $email],
             [
                 'name' => 'Admin Diskominfo HSU',
+                'role' => User::ROLE_ADMIN,
                 'password' => $plainPassword,
                 'email_verified_at' => now(),
                 'alerts_seen_at' => now(),

@@ -8,11 +8,12 @@ use Database\Factories\InstansiFactory;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\SoftDeletes;
 
 class Instansi extends Model
 {
     /** @use HasFactory<InstansiFactory> */
-    use HasFactory;
+    use HasFactory, SoftDeletes;
 
     public const KATEGORI_KEYS = [
         'vertikal',
@@ -37,6 +38,7 @@ class Instansi extends Model
         'kategori',
         'url',
         'feed_url',
+        'skip_tls_verify',
         'status',
         'last_checked_at',
         'last_content_at',
@@ -51,6 +53,7 @@ class Instansi extends Model
         return [
             'status' => Status::class,
             'content_source' => ContentSource::class,
+            'skip_tls_verify' => 'boolean',
             'last_checked_at' => 'datetime',
             'last_content_at' => 'datetime',
             'down_since' => 'datetime',

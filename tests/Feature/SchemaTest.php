@@ -5,9 +5,15 @@ use App\Models\Check;
 use App\Models\Instansi;
 use App\Models\Setting;
 
-it('menghapus riwayat saat instansi dihapus', function () {
+it('melakukan soft-delete instansi sehingga histori checks tetap terjaga untuk audit dan terhapus saat forceDelete', function () {
     $i = Instansi::factory()->has(Check::factory()->count(3))->create();
     $i->delete();
+
+    expect(Instansi::find($i->id))->toBeNull()
+        ->and(Instansi::withTrashed()->find($i->id))->not->toBeNull()
+        ->and(Check::count())->toBe(3);
+
+    $i->forceDelete();
     expect(Check::count())->toBe(0);
 });
 
